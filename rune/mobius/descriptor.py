@@ -6,6 +6,8 @@ from math import comb
 import torch
 import torch.nn as nn
 
+from .pair_table import pair_table_lookup
+
 NUM_OF_ABC = 80  # 3 + 5 + ... + 17 for L_max = 8
 C3B_VALUES = [
     0.238732414637843,
@@ -524,6 +526,75 @@ class AngularDescriptor(nn.Module):
         for L, data in Z_COEFF_DATA.items():
             tensor = torch.tensor(data, dtype=torch.float32)
             self.register_buffer(f"Z{L}", tensor)
+        # Coefficient tables stay in float64: the original expressions mix
+        # float32 buffers (three-body, q222, q112) with float64 Python
+        # constants (q123, q233, q134), and float64 use must preserve both.
+        num_lm = self.L_max * (self.L_max + 2)
+        three_body = torch.zeros((self.L_max, num_lm), dtype=torch.float64)
+        c3 = self.C3B.to(torch.float64)
+        for order in range(1, self.L_max + 1):
+            start = order * order - 1
+            terms = 2 * order + 1
+            three_body[order - 1, start] = c3[start]
+            three_body[order - 1, start + 1 : start + terms] = 2.0 * c3[
+                start + 1 : start + terms
+            ]
+        self.register_buffer("q3_coefficients", three_body, persistent=False)
+
+        cubic_terms = []
+        cubic_slots = {}
+        c4 = self.C4B.to(torch.float64)
+        c4b2 = self.C4B2.to(torch.float64)
+        q222 = [
+            (c4[0], (3, 3, 3)),
+            (c4[1], (3, 4, 4)),
+            (c4[1], (3, 5, 5)),
+            (c4[2], (3, 6, 6)),
+            (c4[2], (3, 7, 7)),
+            (c4[3], (6, 5, 5)),
+            (-c4[3], (6, 4, 4)),
+            (c4[4], (4, 5, 7)),
+        ]
+        q112 = [
+            (c4b2[0], (0, 0, 3)),
+            (c4b2[1], (0, 1, 4)),
+            (c4b2[1], (0, 2, 5)),
+            (c4b2[2], (3, 1, 1)),
+            (c4b2[2], (3, 2, 2)),
+            (c4b2[3], (6, 1, 1)),
+            (-c4b2[3], (6, 2, 2)),
+            (c4b2[4], (1, 2, 7)),
+        ]
+        for enabled, name, terms in (
+            (self.has_q_222, "q222", q222),
+            (self.has_q_112, "q112", q112),
+            (self.has_q_123, "q123", Q123_TERMS),
+            (self.has_q_233, "q233", Q233_TERMS),
+            (self.has_q_134, "q134", Q134_TERMS),
+        ):
+            if not enabled:
+                continue
+            slot = len(cubic_slots)
+            cubic_slots[name] = slot
+            cubic_terms.extend(
+                (coefficient, indices, slot) for coefficient, indices in terms
+            )
+        self.cubic_slots = cubic_slots
+        if cubic_terms:
+            cubic_index = torch.tensor(
+                [indices for _, indices, _ in cubic_terms], dtype=torch.long
+            )
+            cubic_matrix = torch.zeros(
+                (len(cubic_terms), len(cubic_slots)), dtype=torch.float64
+            )
+            for term, (coefficient, _, slot) in enumerate(cubic_terms):
+                cubic_matrix[term, slot] = coefficient
+        else:
+            cubic_index = torch.zeros((0, 3), dtype=torch.long)
+            cubic_matrix = torch.zeros((0, 0), dtype=torch.float64)
+        self.register_buffer("q_cubic_index", cubic_index, persistent=False)
+        self.register_buffer("q_cubic_matrix", cubic_matrix, persistent=False)
+
         derivative_exponents, derivative_coefficients = _angular_basis_derivative_data(
             self.L_max
         )
@@ -572,7 +643,7 @@ class AngularDescriptor(nn.Module):
         return unit_vec, distances, mask
 
     def _compute_basis(self, unit_vec, mask_flat):
-        if self.L_max == 0 or unit_vec.numel() == 0:
+        if self.L_max == 0:
             return unit_vec.new_zeros((unit_vec.shape[0], NUM_OF_ABC))
 
         x = unit_vec[:, 0]
@@ -648,89 +719,58 @@ class AngularDescriptor(nn.Module):
         return basis * self.orthonormal_scale(vectors, l_max)
 
     def _compute_q(self, s):
-        q_list = []
-        for L in range(1, self.L_max + 1):
-            start = L * L - 1
-            num_terms = 2 * L + 1
-            coeffs = self.C3B[start : start + num_terms]
-            comps = s[..., start : start + num_terms]
-            q = coeffs[0] * comps[..., 0] * comps[..., 0]
-            if num_terms > 1:
-                q = q + 2.0 * torch.sum(
-                    coeffs[1:] * comps[..., 1:] * comps[..., 1:], dim=-1
-                )
-            q_list.append(q)
+        if self.has_q_222 and self.L_max < 2:
+            raise ValueError("L_max must be >= 2 to include 4-body descriptors.")
+        if self.has_q_1111 and self.L_max < 1:
+            raise ValueError("L_max must be >= 1 to include 5-body descriptors.")
+        if self.has_q_112 and self.L_max < 2:
+            raise ValueError("L_max must be >= 2 to include q_112.")
+
+        s_sq = s * s
+        three_body = torch.matmul(
+            s_sq, self.q3_coefficients.to(s_sq.dtype).transpose(0, 1)
+        )
+        pieces = [three_body]
+
+        cubic = None
+        if self.cubic_slots:
+            selected = s.index_select(
+                -1, self.q_cubic_index.reshape(-1)
+            ).reshape(*s.shape[:-1], -1, 3)
+            products = selected[..., 0] * selected[..., 1] * selected[..., 2]
+            cubic = torch.matmul(products, self.q_cubic_matrix.to(s.dtype))
+
+        def cubic_component(name):
+            slot = self.cubic_slots[name]
+            return cubic[..., slot : slot + 1]
 
         if self.has_q_222:
-            if self.L_max < 2:
-                raise ValueError("L_max must be >= 2 to include 4-body descriptors.")
-            s3 = s[..., 3]
-            s4 = s[..., 4]
-            s5 = s[..., 5]
-            s6 = s[..., 6]
-            s7 = s[..., 7]
-            q4 = (
-                self.C4B[0] * s3 * s3 * s3
-                + self.C4B[1] * s3 * (s4 * s4 + s5 * s5)
-                + self.C4B[2] * s3 * (s6 * s6 + s7 * s7)
-                + self.C4B[3] * s6 * (s5 * s5 - s4 * s4)
-                + self.C4B[4] * s4 * s5 * s7
-            )
-            q_list.append(q4)
-
+            pieces.append(cubic_component("q222"))
         if self.has_q_1111:
-            if self.L_max < 1:
-                raise ValueError("L_max must be >= 1 to include 5-body descriptors.")
             s0 = s[..., 0]
             s1 = s[..., 1]
             s2 = s[..., 2]
             s0_sq = s0 * s0
             s1_sq_plus_s2_sq = s1 * s1 + s2 * s2
+            c5 = self.C5B.to(s.dtype)
             q5 = (
-                self.C5B[0] * s0_sq * s0_sq
-                + self.C5B[1] * s0_sq * s1_sq_plus_s2_sq
-                + self.C5B[2] * s1_sq_plus_s2_sq * s1_sq_plus_s2_sq
+                c5[0] * s0_sq * s0_sq
+                + c5[1] * s0_sq * s1_sq_plus_s2_sq
+                + c5[2] * s1_sq_plus_s2_sq * s1_sq_plus_s2_sq
             )
-            q_list.append(q5)
-
+            pieces.append(q5.unsqueeze(-1))
         if self.has_q_112:
-            if self.L_max < 2:
-                raise ValueError("L_max must be >= 2 to include q_112.")
-            s10, s11r, s11i = s[..., 0], s[..., 1], s[..., 2]
-            s20, s21r, s21i = s[..., 3], s[..., 4], s[..., 5]
-            s22r, s22i = s[..., 6], s[..., 7]
-            cb = self.C4B2
-            q112 = (
-                cb[0] * s10 * s10 * s20
-                + cb[1] * s10 * (s11r * s21r + s11i * s21i)
-                + cb[2] * s20 * (s11r * s11r + s11i * s11i)
-                + cb[3] * s22r * (s11r * s11r - s11i * s11i)
-                + cb[4] * s11r * s11i * s22i
-            )
-            q_list.append(q112)
-
+            pieces.append(cubic_component("q112"))
         if self.has_q_123:
-            q_list.append(self._evaluate_invariant(s, Q123_TERMS))
+            pieces.append(cubic_component("q123"))
         if self.has_q_233:
-            q_list.append(self._evaluate_invariant(s, Q233_TERMS))
+            pieces.append(cubic_component("q233"))
         if self.has_q_134:
-            q_list.append(self._evaluate_invariant(s, Q134_TERMS))
+            pieces.append(cubic_component("q134"))
 
-        return (
-            torch.stack(q_list, dim=-1)
-            if q_list
-            else s.new_zeros((s.shape[0], s.shape[1], 0))
-        )
-
-    @staticmethod
-    def _evaluate_invariant(s, terms):
-        result = torch.zeros_like(s[..., 0])
-        for coefficient, indices in terms:
-            term = s[..., indices[0]]
-            for index in indices[1:]:
-                term = term * s[..., index]
-            result = result + coefficient * term
-        return result
+        if len(pieces) == 1 and pieces[0].shape[-1] == 0:
+            return s.new_zeros((s.shape[0], s.shape[1], 0))
+        return torch.cat(pieces, dim=-1)
 
     def forward(self, types, positions, angular_neighbors, angular_offsets):
         unit_vec, distances, mask = self._gather_neighbor_vectors(
@@ -800,30 +840,67 @@ class Descriptor(nn.Module):
         params["has_q_134"] = has_q_134
 
     @staticmethod
-    def _pair_geometry(types, positions, neighbors, offsets):
-        mask = neighbors != -1
-        max_neighbors = neighbors.shape[1]
-        center_grid = (
-            torch.arange(positions.shape[0], device=positions.device)
-            .unsqueeze(1)
-            .expand(-1, max_neighbors)
-        )
-        center = center_grid[mask]
-        neighbor = neighbors[mask]
+    def _pair_geometry(positions, center, neighbor, offsets):
         vectors = (
             positions[neighbor]
-            + offsets.to(device=positions.device, dtype=positions.dtype)[mask]
+            + offsets.to(device=positions.device, dtype=positions.dtype)
             - positions[center]
         )
         distances = torch.linalg.norm(vectors, dim=-1)
         inverse_distance = torch.reciprocal(torch.clamp(distances, min=1.0e-12))
         return center, neighbor, vectors, distances, inverse_distance
 
+    @staticmethod
+    def _compact_edges(neighbors, offsets):
+        """Flatten a padded neighbor list into center/neighbor/shift arrays."""
+        mask = neighbors != -1
+        center_grid = (
+            torch.arange(neighbors.shape[0], device=neighbors.device)
+            .unsqueeze(1)
+            .expand(-1, neighbors.shape[1])
+        )
+        return center_grid[mask], neighbors[mask], offsets[mask]
+
+    def _edge_arrays(self, batch):
+        if "radial_center" in batch:
+            return (
+                batch["radial_center"],
+                batch["radial_neighbor"],
+                batch["radial_offsets"],
+                batch["angular_center"],
+                batch["angular_neighbor"],
+                batch["angular_offsets"],
+            )
+        (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+        ) = self._compact_edges(batch["radial_neighbors"], batch["radial_offsets"])
+        (
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        ) = self._compact_edges(batch["angular_neighbors"], batch["angular_offsets"])
+        return (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        )
+
     def compute_state(self, batch, track_geometry=False):
         types = batch["types"]
         positions = batch["positions"]
-        radial_offsets = batch["radial_offsets"]
-        angular_offsets = batch["angular_offsets"]
+        (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        ) = self._edge_arrays(batch)
         if not track_geometry:
             positions = positions.detach()
             radial_offsets = radial_offsets.detach()
@@ -831,52 +908,48 @@ class Descriptor(nn.Module):
 
         n_atoms = positions.shape[0]
         pi_rad, pj_rad, rij_rad, dij_rad, inv_rad = self._pair_geometry(
-            types,
             positions,
-            batch["radial_neighbors"],
+            radial_center,
+            radial_neighbor,
             radial_offsets,
         )
         fk_rad, fkp_rad = _chebyshev_basis_with_derivative(
             dij_rad, self.radial.r_c, self.radial.k_max
         )
-        if pi_rad.numel():
-            c_rad = self.radial.c_table[types[pi_rad], types[pj_rad]]
-            pair_radial = torch.einsum("pnk,pk->pn", c_rad, fk_rad)
-            q_radial = positions.new_zeros((n_atoms, self.radial.n_desc))
-            q_radial.scatter_add_(
-                0, pi_rad.unsqueeze(-1).expand_as(pair_radial), pair_radial
-            )
-        else:
-            q_radial = positions.new_zeros((n_atoms, self.radial.n_desc))
-            q_radial = q_radial + self.radial.c_table.sum() * 0.0
+        c_rad = pair_table_lookup(
+            self.radial.c_table, types[pi_rad], types[pj_rad]
+        )
+        pair_radial = torch.einsum("pnk,pk->pn", c_rad, fk_rad)
+        q_radial = positions.new_zeros((n_atoms, self.radial.n_desc))
+        q_radial = q_radial + self.radial.c_table.reshape(-1)[0] * 0.0
+        q_radial.scatter_add_(
+            0, pi_rad.unsqueeze(-1).expand_as(pair_radial), pair_radial
+        )
 
         pi_ang, pj_ang, rij_ang, dij_ang, inv_ang = self._pair_geometry(
-            types,
             positions,
-            batch["angular_neighbors"],
+            angular_center,
+            angular_neighbor,
             angular_offsets,
         )
         fk_ang, fkp_ang = _chebyshev_basis_with_derivative(
             dij_ang, self.angular.r_c, self.angular.k_max
         )
         num_lm = self.angular.L_max * (self.angular.L_max + 2)
-        if pi_ang.numel():
-            c_ang = self.angular.c_table[types[pi_ang], types[pj_ang]]
-            gn_ang = torch.einsum("pnk,pk->pn", c_ang, fk_ang)
-            unit = rij_ang * inv_ang.unsqueeze(-1)
-            blm = self.angular._compute_basis(unit, None)[:, :num_lm]
-            pair_moments = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
-            moments = positions.new_zeros((n_atoms, self.angular.n_desc, num_lm))
-            moments.scatter_add_(
-                0,
-                pi_ang.unsqueeze(-1).unsqueeze(-1).expand_as(pair_moments),
-                pair_moments,
-            )
-        else:
-            gn_ang = positions.new_zeros((0, self.angular.n_desc))
-            blm = positions.new_zeros((0, num_lm))
-            moments = positions.new_zeros((n_atoms, self.angular.n_desc, num_lm))
-            moments = moments + self.angular.c_table.sum() * 0.0
+        c_ang = pair_table_lookup(
+            self.angular.c_table, types[pi_ang], types[pj_ang]
+        )
+        gn_ang = torch.einsum("pnk,pk->pn", c_ang, fk_ang)
+        unit = rij_ang * inv_ang.unsqueeze(-1)
+        blm = self.angular._compute_basis(unit, None)[:, :num_lm]
+        pair_moments = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
+        moments = positions.new_zeros((n_atoms, self.angular.n_desc, num_lm))
+        moments = moments + self.angular.c_table.reshape(-1)[0] * 0.0
+        moments.scatter_add_(
+            0,
+            pi_ang.unsqueeze(-1).unsqueeze(-1).expand_as(pair_moments),
+            pair_moments,
+        )
 
         q_angular = self.angular._compute_q(moments)
         values = torch.cat(

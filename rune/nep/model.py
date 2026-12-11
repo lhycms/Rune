@@ -207,20 +207,36 @@ class NEP(nn.Module):
                 deformation,
                 atom_structure_ids,
             )
-            descriptor_batch["radial_offsets"] = _apply_structure_deformation(
-                batch["radial_offsets"].to(
-                    device=positions.device, dtype=positions.dtype
-                ),
-                deformation,
-                atom_structure_ids,
-            )
-            descriptor_batch["angular_offsets"] = _apply_structure_deformation(
-                batch["angular_offsets"].to(
-                    device=positions.device, dtype=positions.dtype
-                ),
-                deformation,
-                atom_structure_ids,
-            )
+            if "radial_center" in batch:
+                descriptor_batch["radial_offsets"] = _apply_structure_deformation(
+                    batch["radial_offsets"].to(
+                        device=positions.device, dtype=positions.dtype
+                    ),
+                    deformation,
+                    atom_structure_ids[batch["radial_center"]],
+                )
+                descriptor_batch["angular_offsets"] = _apply_structure_deformation(
+                    batch["angular_offsets"].to(
+                        device=positions.device, dtype=positions.dtype
+                    ),
+                    deformation,
+                    atom_structure_ids[batch["angular_center"]],
+                )
+            else:
+                descriptor_batch["radial_offsets"] = _apply_structure_deformation(
+                    batch["radial_offsets"].to(
+                        device=positions.device, dtype=positions.dtype
+                    ),
+                    deformation,
+                    atom_structure_ids,
+                )
+                descriptor_batch["angular_offsets"] = _apply_structure_deformation(
+                    batch["angular_offsets"].to(
+                        device=positions.device, dtype=positions.dtype
+                    ),
+                    deformation,
+                    atom_structure_ids,
+                )
 
         descriptor_state = self.descriptor.compute_state(
             descriptor_batch,

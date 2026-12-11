@@ -33,6 +33,126 @@ def _pack_neighbor_data(neighbor_ids, neighbor_offsets, n_atoms, max_neighbors):
     return nbr, offsets
 
 
+def build_neighbor_list_compact(
+    positions,
+    cell,
+    pbc,
+    cutoff_radial,
+    cutoff_angular,
+    max_neighbors_radial,
+    max_neighbors_angular,
+):
+    """Return compact edge arrays in the padded row-major neighbor order.
+
+    Each list contains one entry per valid directed pair: the center atom,
+    the neighbor atom and the periodic shift that maps the neighbor position
+    into the center's minimum-image cell. Validation matches
+    :func:`build_neighbor_list`; the returned order equals the order obtained
+    by flattening that padded representation row by row.
+    """
+    positions = np.asarray(positions, dtype=np.float64)
+    cell = np.asarray(cell, dtype=np.float64)
+    pbc = np.asarray(pbc, dtype=bool)
+    n_atoms = positions.shape[0]
+
+    if positions.shape != (n_atoms, 3):
+        raise ValueError(f"positions should have shape (N, 3), got {positions.shape}.")
+    if cell.shape != (3, 3):
+        raise ValueError(f"cell should have shape (3, 3), got {cell.shape}.")
+
+    empty = (
+        np.zeros(0, dtype=np.int64),
+        np.zeros(0, dtype=np.int64),
+        np.zeros((0, 3), dtype=np.float32),
+    )
+    if n_atoms == 0:
+        return (*empty, *empty)
+
+    rc_max = max(float(cutoff_radial), float(cutoff_angular))
+    if not pbc.any():
+        cell = np.eye(3, dtype=np.float64)
+    else:
+        for axis in np.flatnonzero(pbc):
+            if np.linalg.norm(cell[axis]) < 1.0e-12:
+                raise ValueError(f"Periodic cell vector {axis} has zero length.")
+        cell = np.asarray(complete_cell(cell), dtype=np.float64)
+    thickness = _cell_thickness(cell)
+    num_cells = np.ones(3, dtype=np.int64)
+    for d in range(3):
+        if pbc[d]:
+            num_cells[d] = max(1, int(np.ceil(2.0 * rc_max / thickness[d])))
+
+    expanded_cell = cell.copy()
+    expanded_cell[0] *= num_cells[0]
+    expanded_cell[1] *= num_cells[1]
+    expanded_cell[2] *= num_cells[2]
+    inv_expanded_cell = np.linalg.inv(expanded_cell)
+
+    base_delta = positions[None, :, :] - positions[:, None, :]
+    eye_mask = np.eye(n_atoms, dtype=bool)
+    cutoff_radial_sq = float(cutoff_radial) ** 2
+    cutoff_angular_sq = float(cutoff_angular) ** 2
+
+    radial_parts = ([], [], [])
+    angular_parts = ([], [], [])
+
+    range_a = range(num_cells[0]) if pbc[0] else range(1)
+    range_b = range(num_cells[1]) if pbc[1] else range(1)
+    range_c = range(num_cells[2]) if pbc[2] else range(1)
+
+    for ia, ib, ic in product(range_a, range_b, range_c):
+        shift = ia * cell[0] + ib * cell[1] + ic * cell[2]
+        delta = base_delta + shift
+        frac = delta @ inv_expanded_cell
+        if pbc[0]:
+            frac[..., 0] -= np.rint(frac[..., 0])
+        if pbc[1]:
+            frac[..., 1] -= np.rint(frac[..., 1])
+        if pbc[2]:
+            frac[..., 2] -= np.rint(frac[..., 2])
+        delta_mic = frac @ expanded_cell
+        dist2 = np.einsum("ijk,ijk->ij", delta_mic, delta_mic)
+
+        mask_radial = dist2 < cutoff_radial_sq
+        mask_angular = dist2 < cutoff_angular_sq
+        if ia == 0 and ib == 0 and ic == 0:
+            mask_radial &= ~eye_mask
+            mask_angular &= ~eye_mask
+
+        for parts, mask in ((radial_parts, mask_radial), (angular_parts, mask_angular)):
+            rows, cols = np.nonzero(mask)
+            if rows.size:
+                parts[0].append(rows.astype(np.int64))
+                parts[1].append(cols.astype(np.int64))
+                parts[2].append(
+                    (delta_mic[rows, cols] - base_delta[rows, cols]).astype(
+                        np.float32
+                    )
+                )
+
+    def finish(parts, max_neighbors):
+        if not parts[0]:
+            return empty
+        centers = np.concatenate(parts[0])
+        neighbors = np.concatenate(parts[1])
+        offsets = np.concatenate(parts[2], axis=0)
+        order = np.argsort(centers, kind="stable")
+        centers = centers[order]
+        counts = np.bincount(centers, minlength=n_atoms)
+        maximum = int(counts.max()) if counts.size else 0
+        if maximum > max_neighbors:
+            raise ValueError(
+                f"Neighbor count {maximum} exceeds max_neighbors={max_neighbors}. "
+                "Increase max_neighbors_radial/max_neighbors_angular."
+            )
+        return centers, neighbors[order], offsets[order]
+
+    return (
+        *finish(radial_parts, max_neighbors_radial),
+        *finish(angular_parts, max_neighbors_angular),
+    )
+
+
 def build_neighbor_list(
     positions,
     cell,

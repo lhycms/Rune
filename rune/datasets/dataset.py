@@ -2,16 +2,18 @@ import numpy as np
 import torch
 from ase.data import atomic_numbers, chemical_symbols
 from torch.utils.data import Dataset
-from .neighbor import build_neighbor_list
+from .neighbor import build_neighbor_list_compact
 
 
 def collate_fn(batch):
     atom_offset = 0
     types_list = []
     positions_list = []
+    radial_centers_list = []
     radial_neighbors_list = []
-    angular_neighbors_list = []
     radial_offsets_list = []
+    angular_centers_list = []
+    angular_neighbors_list = []
     angular_offsets_list = []
 
     n_atoms_per_structure = []
@@ -27,16 +29,11 @@ def collate_fn(batch):
         positions_list.append(item["positions"])
         n_atoms_per_structure.append(item["n_atoms"])
 
-        nbs_rad = item["radial_neighbors"].clone()
-        valid_rad = nbs_rad != -1
-        nbs_rad[valid_rad] += atom_offset
-        radial_neighbors_list.append(nbs_rad)
+        radial_centers_list.append(item["radial_center"] + atom_offset)
+        radial_neighbors_list.append(item["radial_neighbor"] + atom_offset)
         radial_offsets_list.append(item["radial_offsets"])
-
-        nbs_ang = item["angular_neighbors"].clone()
-        valid_ang = nbs_ang != -1
-        nbs_ang[valid_ang] += atom_offset
-        angular_neighbors_list.append(nbs_ang)
+        angular_centers_list.append(item["angular_center"] + atom_offset)
+        angular_neighbors_list.append(item["angular_neighbor"] + atom_offset)
         angular_offsets_list.append(item["angular_offsets"])
 
         e = item.get("energy", None)
@@ -54,20 +51,18 @@ def collate_fn(batch):
 
     types = torch.cat(types_list, dim=0)
     positions = torch.cat(positions_list, dim=0)
-    radial_neighbors = torch.cat(radial_neighbors_list, dim=0)
-    angular_neighbors = torch.cat(angular_neighbors_list, dim=0)
-    radial_offsets = torch.cat(radial_offsets_list, dim=0)
-    angular_offsets = torch.cat(angular_offsets_list, dim=0)
 
     result = {
         "types": types,  # [N_atoms_total]
         "positions": positions,  # [N_atoms_total, 3]
         "n_atoms_per_structure": torch.tensor(n_atoms_per_structure, dtype=torch.long),
         "batch_size": len(batch),  # int
-        "radial_neighbors": radial_neighbors,  # [N_atoms_total, max_neighbors_radial]
-        "angular_neighbors": angular_neighbors,  # [N_atoms_total, max_neighbors_angular]
-        "radial_offsets": radial_offsets,  # [N_atoms_total, max_neighbors_radial, 3]
-        "angular_offsets": angular_offsets,  # [N_atoms_total, max_neighbors_angular, 3]
+        "radial_center": torch.cat(radial_centers_list, dim=0),  # [P_radial]
+        "radial_neighbor": torch.cat(radial_neighbors_list, dim=0),  # [P_radial]
+        "radial_offsets": torch.cat(radial_offsets_list, dim=0),  # [P_radial, 3]
+        "angular_center": torch.cat(angular_centers_list, dim=0),  # [P_angular]
+        "angular_neighbor": torch.cat(angular_neighbors_list, dim=0),  # [P_angular]
+        "angular_offsets": torch.cat(angular_offsets_list, dim=0),  # [P_angular, 3]
     }
 
     if any(is_energy):
@@ -138,11 +133,13 @@ class StructureDataset(Dataset):
         positions = torch.tensor(atoms.get_positions(), dtype=torch.float32)
 
         (
+            centers_rad,
             neighbors_rad,
             offsets_rad,
+            centers_ang,
             neighbors_ang,
             offsets_ang,
-        ) = build_neighbor_list(
+        ) = build_neighbor_list_compact(
             positions=atoms.get_positions(),
             cell=atoms.get_cell().array,
             pbc=atoms.get_pbc(),
@@ -156,10 +153,12 @@ class StructureDataset(Dataset):
             "n_atoms": n_atoms,  # int
             "types": types,  # [N_atoms]
             "positions": positions,  # [N_atoms, 3]
-            "radial_neighbors": torch.from_numpy(neighbors_rad).long(),
-            "angular_neighbors": torch.from_numpy(neighbors_ang).long(),
-            "radial_offsets": torch.from_numpy(offsets_rad).float(),
-            "angular_offsets": torch.from_numpy(offsets_ang).float(),
+            "radial_center": torch.from_numpy(centers_rad),
+            "radial_neighbor": torch.from_numpy(neighbors_rad),
+            "radial_offsets": torch.from_numpy(offsets_rad),
+            "angular_center": torch.from_numpy(centers_ang),
+            "angular_neighbor": torch.from_numpy(neighbors_ang),
+            "angular_offsets": torch.from_numpy(offsets_ang),
         }
 
         energy = _get_label(atoms, "energy")

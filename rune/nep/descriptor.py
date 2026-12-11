@@ -774,30 +774,66 @@ class Descriptor(nn.Module):
         params["has_q_134"] = has_q_134
 
     @staticmethod
-    def _pair_geometry(types, positions, neighbors, offsets):
-        mask = neighbors != -1
-        max_neighbors = neighbors.shape[1]
-        center_grid = (
-            torch.arange(positions.shape[0], device=positions.device)
-            .unsqueeze(1)
-            .expand(-1, max_neighbors)
-        )
-        center = center_grid[mask]
-        neighbor = neighbors[mask]
+    def _pair_geometry(positions, center, neighbor, offsets):
         vectors = (
             positions[neighbor]
-            + offsets.to(device=positions.device, dtype=positions.dtype)[mask]
+            + offsets.to(device=positions.device, dtype=positions.dtype)
             - positions[center]
         )
         distances = torch.linalg.norm(vectors, dim=-1)
         inverse_distance = torch.reciprocal(torch.clamp(distances, min=1.0e-12))
         return center, neighbor, vectors, distances, inverse_distance
 
+    @staticmethod
+    def _compact_edges(neighbors, offsets):
+        mask = neighbors != -1
+        center_grid = (
+            torch.arange(neighbors.shape[0], device=neighbors.device)
+            .unsqueeze(1)
+            .expand(-1, neighbors.shape[1])
+        )
+        return center_grid[mask], neighbors[mask], offsets[mask]
+
+    def _edge_arrays(self, batch):
+        if "radial_center" in batch:
+            return (
+                batch["radial_center"],
+                batch["radial_neighbor"],
+                batch["radial_offsets"],
+                batch["angular_center"],
+                batch["angular_neighbor"],
+                batch["angular_offsets"],
+            )
+        (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+        ) = self._compact_edges(batch["radial_neighbors"], batch["radial_offsets"])
+        (
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        ) = self._compact_edges(batch["angular_neighbors"], batch["angular_offsets"])
+        return (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        )
+
     def compute_state(self, batch, track_geometry=False):
         types = batch["types"]
         positions = batch["positions"]
-        radial_offsets = batch["radial_offsets"]
-        angular_offsets = batch["angular_offsets"]
+        (
+            radial_center,
+            radial_neighbor,
+            radial_offsets,
+            angular_center,
+            angular_neighbor,
+            angular_offsets,
+        ) = self._edge_arrays(batch)
         if not track_geometry:
             positions = positions.detach()
             radial_offsets = radial_offsets.detach()
@@ -805,9 +841,9 @@ class Descriptor(nn.Module):
 
         n_atoms = positions.shape[0]
         pi_rad, pj_rad, rij_rad, dij_rad, inv_rad = self._pair_geometry(
-            types,
             positions,
-            batch["radial_neighbors"],
+            radial_center,
+            radial_neighbor,
             radial_offsets,
         )
         fk_rad, fkp_rad = _chebyshev_basis_with_derivative(
@@ -825,9 +861,9 @@ class Descriptor(nn.Module):
             q_radial = q_radial + self.radial.c_table.sum() * 0.0
 
         pi_ang, pj_ang, rij_ang, dij_ang, inv_ang = self._pair_geometry(
-            types,
             positions,
-            batch["angular_neighbors"],
+            angular_center,
+            angular_neighbor,
             angular_offsets,
         )
         fk_ang, fkp_ang = _chebyshev_basis_with_derivative(

@@ -7,11 +7,13 @@ parameters.
 
 import torch
 
+from .pair_table import pair_table_lookup
+
 
 def _type_contraction(basis, center, neighbor, types, coefficients):
-    if center.numel() == 0:
-        return basis.new_zeros((0, coefficients.shape[2]))
-    pair_coefficients = coefficients[types[center], types[neighbor]]
+    pair_coefficients = pair_table_lookup(
+        coefficients, types[center], types[neighbor]
+    )
     return torch.einsum("pnk,pk->pn", pair_coefficients, basis)
 
 
@@ -182,62 +184,60 @@ def contract_forces(
         state.types,
         descriptor.radial.c_table,
     )
-    if radial.center.numel():
-        radial_scalar = (
-            energy_gradient[radial.center, : descriptor.radial.n_desc]
-            * radial_derivative
-        ).sum(-1)
-        radial_gradient = (
-            radial_scalar * radial.inverse_distance
-        ).unsqueeze(-1) * radial.vectors
-        _accumulate_pair_gradient(forces, virial, radial, radial_gradient)
+    radial_scalar = (
+        energy_gradient[radial.center, : descriptor.radial.n_desc]
+        * radial_derivative
+    ).sum(-1)
+    radial_gradient = (
+        radial_scalar * radial.inverse_distance
+    ).unsqueeze(-1) * radial.vectors
+    _accumulate_pair_gradient(forces, virial, radial, radial_gradient)
 
     angular = state.angular
-    if angular.center.numel():
-        angular_weight = _angular_weight(
-            descriptor, energy_gradient, angular.moments
-        )
-        if moment_gradient is not None:
-            angular_weight = angular_weight + moment_gradient
-        pair_weight = angular_weight[angular.center]
-        angular_radial_derivative = _type_contraction(
-            angular.basis_derivative,
-            angular.center,
-            angular.neighbor,
-            state.types,
-            descriptor.angular.c_table,
-        )
-        radial_basis_gradient = (
-            angular_radial_derivative.unsqueeze(-1)
-            * angular.basis.unsqueeze(1)
-        )
-        radial_scalar = (pair_weight * radial_basis_gradient).sum((1, 2))
-        radial_part = (
-            radial_scalar * angular.inverse_distance
-        ).unsqueeze(-1) * angular.vectors
+    angular_weight = _angular_weight(
+        descriptor, energy_gradient, angular.moments
+    )
+    if moment_gradient is not None:
+        angular_weight = angular_weight + moment_gradient
+    pair_weight = angular_weight[angular.center]
+    angular_radial_derivative = _type_contraction(
+        angular.basis_derivative,
+        angular.center,
+        angular.neighbor,
+        state.types,
+        descriptor.angular.c_table,
+    )
+    radial_basis_gradient = (
+        angular_radial_derivative.unsqueeze(-1)
+        * angular.basis.unsqueeze(1)
+    )
+    radial_scalar = (pair_weight * radial_basis_gradient).sum((1, 2))
+    radial_part = (
+        radial_scalar * angular.inverse_distance
+    ).unsqueeze(-1) * angular.vectors
 
-        unit = angular.vectors * angular.inverse_distance.unsqueeze(-1)
-        with torch.no_grad():
-            basis_derivative = _angular_basis_derivative(
-                unit[:, 0],
-                unit[:, 1],
-                unit[:, 2],
-                descriptor.angular.basis_derivative_exponents,
-                descriptor.angular.basis_derivative_coefficients,
-            )
-        weighted_radial = (
-            pair_weight * angular.radial_values.unsqueeze(-1)
-        ).sum(1)
-        direction_part = (
-            weighted_radial.unsqueeze(-1) * basis_derivative
-        ).sum(1) * angular.inverse_distance.unsqueeze(-1)
-        projected = (
-            weighted_radial
-            * (unit.unsqueeze(1) * basis_derivative).sum(-1)
-        ).sum(1) * angular.inverse_distance
-        angular_gradient = (
-            radial_part + direction_part - projected.unsqueeze(-1) * unit
+    unit = angular.vectors * angular.inverse_distance.unsqueeze(-1)
+    with torch.no_grad():
+        basis_derivative = _angular_basis_derivative(
+            unit[:, 0],
+            unit[:, 1],
+            unit[:, 2],
+            descriptor.angular.basis_derivative_exponents,
+            descriptor.angular.basis_derivative_coefficients,
         )
-        _accumulate_pair_gradient(forces, virial, angular, angular_gradient)
+    weighted_radial = (
+        pair_weight * angular.radial_values.unsqueeze(-1)
+    ).sum(1)
+    direction_part = (
+        weighted_radial.unsqueeze(-1) * basis_derivative
+    ).sum(1) * angular.inverse_distance.unsqueeze(-1)
+    projected = (
+        weighted_radial
+        * (unit.unsqueeze(1) * basis_derivative).sum(-1)
+    ).sum(1) * angular.inverse_distance
+    angular_gradient = (
+        radial_part + direction_part - projected.unsqueeze(-1) * unit
+    )
+    _accumulate_pair_gradient(forces, virial, angular, angular_gradient)
 
     return forces, virial

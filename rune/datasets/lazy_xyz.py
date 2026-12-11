@@ -10,7 +10,7 @@ import torch
 from ase.data import atomic_numbers
 from torch.utils.data import Dataset
 
-from .neighbor import build_neighbor_list
+from .neighbor import build_neighbor_list_compact
 
 
 class LazyDataset(Dataset):
@@ -126,11 +126,13 @@ class LazyDataset(Dataset):
             )
 
         (
+            centers_rad,
             neighbors_rad,
             offsets_rad,
+            centers_ang,
             neighbors_ang,
             offsets_ang,
-        ) = build_neighbor_list(
+        ) = build_neighbor_list_compact(
             positions=frame["positions"],
             cell=frame["cell"],
             pbc=frame["pbc"],
@@ -144,10 +146,12 @@ class LazyDataset(Dataset):
             "n_atoms": n_atoms,
             "types": torch.tensor(types, dtype=torch.long),
             "positions": torch.from_numpy(frame["positions"]).float(),
-            "radial_neighbors": torch.from_numpy(neighbors_rad).long(),
-            "angular_neighbors": torch.from_numpy(neighbors_ang).long(),
-            "radial_offsets": torch.from_numpy(offsets_rad).float(),
-            "angular_offsets": torch.from_numpy(offsets_ang).float(),
+            "radial_center": torch.from_numpy(centers_rad),
+            "radial_neighbor": torch.from_numpy(neighbors_rad),
+            "radial_offsets": torch.from_numpy(offsets_rad),
+            "angular_center": torch.from_numpy(centers_ang),
+            "angular_neighbor": torch.from_numpy(neighbors_ang),
+            "angular_offsets": torch.from_numpy(offsets_ang),
         }
 
         if frame["energy"] is not None:
