@@ -196,10 +196,15 @@ Requirements and limits:
   startup.
 - The first epochs include graph captures for new shapes; steady throughput
   appears once the batch-shape buckets have been seen.
-- Graph capture retains the peak training-step memory of each bucket. On a
-  24 GB device, batch sizes up to about 64 are comfortable; larger batches can
-  exhaust memory during capture. Reduce `data.batch_size` or disable
-  `runtime.cuda_graph` when that happens.
+- Graph capture retains the peak training-step memory of each bucket, and the
+  number of live buckets depends on the batch compositions encountered. On a
+  24 GB device, batch 64 is the safe default. Batch 128 worked in our shuffled
+  runs (graph 2.3 s/epoch, graph + compile 2.1 s/epoch), but a fixed-order
+  (`shuffle = false`) batch-128 run exhausted memory because the composition,
+  and therefore the bucket sizes, differed; treat larger batches as
+  shape-dependent. Batch 256 did not fit in either mode. Reduce
+  `data.batch_size` or disable `runtime.cuda_graph` when capture runs out of
+  memory.
 - Captured-backward accumulation into fixed gradient buffers means training
   runs must not replace `.grad` tensors (`set_to_none`); the trainer zeroes
   gradients in place automatically in this mode.
