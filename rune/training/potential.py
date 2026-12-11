@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 
 from ..datasets.data import build_dataloaders, get_dataset_path
-from ..runtime.distributed import DistributedContext, unwrap_model
+from ..runtime.distributed import DistributedContext, GradientSync, unwrap_model
 from ..runtime.checkpoint import Checkpoint, create_output_dirs
 from ..runtime.logging import MetricsLogger
 from ..runtime.random import seed_all
@@ -79,11 +79,25 @@ class GradientTrainer:
         self.context.barrier()
 
         model.to(self.device)
-        self.model = self.context.wrap_model(model, ddp_options=ddp_options)
+        if runtime["cuda_graph"]:
+            # The graph path bypasses DDP hooks; gradients are averaged
+            # explicitly after each window so captured graphs stay NCCL-free.
+            self.model = model
+            if self.context.is_distributed:
+                with torch.no_grad():
+                    for parameter in self.model.parameters():
+                        self.context.broadcast_tensor(parameter, src=0)
+        else:
+            self.model = self.context.wrap_model(model, ddp_options=ddp_options)
         self.train_loader, self.test_loader = build_dataloaders(
             self.path, config, model_params, context=self.context
         )
         self.graph_stepper = self._build_graph_stepper(cuda_graph_supported)
+        self.grad_sync = (
+            GradientSync(list(self.model.parameters()), self.context)
+            if self.graph_stepper is not None and self.context.is_distributed
+            else None
+        )
         self.optimizer = _build_optimizer(self.model, config["optimizer"])
         self.scheduler = _build_scheduler(
             self.optimizer, config["optimizer"], config["scheduler"]
@@ -285,10 +299,6 @@ class GradientTrainer:
             raise ValueError(
                 "runtime.cuda_graph requires a model plugin with CUDA graph support."
             )
-        if self.context.is_distributed:
-            raise ValueError(
-                "runtime.cuda_graph does not support distributed execution."
-            )
         if self.device.type != "cuda":
             raise ValueError("runtime.cuda_graph requires a CUDA device.")
         from .cuda_graph import GraphStepper
@@ -299,6 +309,7 @@ class GradientTrainer:
             self.config["loss"],
             self.device,
             compile_descriptor=bool(runtime["cuda_graph_compile"]),
+            world_size=self.context.world_size,
         )
 
     def _zero_gradients(self) -> None:
@@ -359,6 +370,8 @@ class GradientTrainer:
                         )
                         loss.backward()
                 if should_step:
+                    if self.grad_sync is not None:
+                        self.grad_sync.sync()
                     self._clip_gradients()
                     self.optimizer.step()
                     self._zero_gradients()

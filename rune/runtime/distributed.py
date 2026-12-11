@@ -86,7 +86,7 @@ class DistributedContext:
     def barrier(self) -> None:
         if not self._process_group_initialized:
             return
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and self.backend == "nccl":
             dist.barrier(device_ids=[self.device.index])
         else:
             dist.barrier()
@@ -154,6 +154,51 @@ def resolve_device(
 
 def unwrap_model(model):
     return model.module if hasattr(model, "module") else model
+
+
+class GradientSync:
+    """Average gradients across ranks with one flat collective.
+
+    Used by the CUDA-graph training path, which bypasses DistributedDataParallel
+    hooks so captured graphs never contain NCCL operations.
+    """
+
+    def __init__(self, parameters, context: DistributedContext):
+        self.parameters = [p for p in parameters if p.requires_grad]
+        self.context = context
+        self.numel = sum(p.numel() for p in self.parameters)
+        self.flat = None
+
+    def sync(self) -> None:
+        if not self.context.is_distributed:
+            return
+        if self.flat is None:
+            reference = next(
+                p.grad for p in self.parameters if p.grad is not None
+            )
+            self.flat = torch.empty(
+                self.numel, dtype=reference.dtype, device=reference.device
+            )
+        offset = 0
+        for parameter in self.parameters:
+            count = parameter.numel()
+            target = self.flat[offset : offset + count]
+            if parameter.grad is None:
+                target.zero_()
+            else:
+                target.copy_(parameter.grad.reshape(-1))
+            offset += count
+        self.context.all_reduce_sum(self.flat)
+        self.flat.mul_(1.0 / self.context.world_size)
+        offset = 0
+        for parameter in self.parameters:
+            count = parameter.numel()
+            source = self.flat[offset : offset + count]
+            if parameter.grad is None:
+                parameter.grad = source.view_as(parameter).clone()
+            else:
+                parameter.grad.reshape(-1).copy_(source)
+            offset += count
 
 
 def _select_backend(device: torch.device) -> str:

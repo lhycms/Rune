@@ -187,8 +187,13 @@ Requirements and limits:
 - The selected model plugin must implement `supports_cuda_graph(params)`
   (the Möbius plugin does), and every training batch must carry energy, force
   and virial labels.
-- Execution must be single process; distributed training and CUDA graphs are
-  rejected together.
+- Distributed training is supported without wrapping the model in
+  `DistributedDataParallel`: each rank captures and replays its own graphs, and
+  the trainer averages the flattened gradients with one collective after every
+  optimization window before clipping and stepping. Captured graphs therefore
+  contain no NCCL operations. Launch is unchanged (`torchrun` or `RANK`/
+  `WORLD_SIZE` environment variables); parameters are broadcast from rank 0 at
+  startup.
 - The first epochs include graph captures for new shapes; steady throughput
   appears once the batch-shape buckets have been seen.
 - Graph capture retains the peak training-step memory of each bucket. On a

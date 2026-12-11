@@ -151,6 +151,7 @@ class GraphStepper:
         loss_weights,
         device,
         compile_descriptor: bool = True,
+        world_size: int = 1,
     ):
         self.model = model
         self.structures = int(structures)
@@ -163,6 +164,10 @@ class GraphStepper:
             ],
             device=device,
         )
+        # Distributed training keeps the DDP convention: scale the local loss
+        # by the world size so the averaged gradient all-reduce yields the
+        # global loss gradient.
+        self.gradient_scale = float(max(1, int(world_size)))
         self.buckets: dict[tuple[int, int, int], _Bucket] = {}
         self.stream = torch.cuda.Stream(device=device)
         self.pool = torch.cuda.graph_pool_handle()
@@ -264,7 +269,9 @@ class GraphStepper:
                 bucket.is_virial.sum() * 6.0,
             )
         )
-        loss = (sums * self.weights / bucket.norm_counts.clamp_min(1.0)).sum()
+        loss = (
+            sums * self.weights / bucket.norm_counts.clamp_min(1.0)
+        ).sum() * self.gradient_scale
         loss.backward()
         return loss, sums, local_counts
 
