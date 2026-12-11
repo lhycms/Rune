@@ -594,6 +594,7 @@ class AngularDescriptor(nn.Module):
             cubic_matrix = torch.zeros((0, 0), dtype=torch.float64)
         self.register_buffer("q_cubic_index", cubic_index, persistent=False)
         self.register_buffer("q_cubic_matrix", cubic_matrix, persistent=False)
+        self._orthonormal_cache = {}
 
         extra_components = set()
         if self.has_q_1111:
@@ -716,12 +717,19 @@ class AngularDescriptor(nn.Module):
         The descriptor metric is diag(C_m * (1 if m=0 else 2)).
         Construct from the original constants in the requested precision; no
         new persistent buffer is added to historical descriptor checkpoints.
+        The per-dtype/device constant is cached so CUDA-graph capture never
+        uploads a host tensor mid-capture.
         """
         size = l_max * (l_max + 2)
-        metric = reference.new_tensor(C3B_VALUES[:size]) * 2.0
-        for order in range(1, l_max + 1):
-            metric[order * order - 1] *= 0.5
-        return metric.sqrt()
+        key = (reference.dtype, reference.device)
+        metric = self._orthonormal_cache.get(key)
+        if metric is None:
+            full_size = self.L_max * (self.L_max + 2)
+            metric = reference.new_tensor(C3B_VALUES[:full_size]) * 2.0
+            for order in range(1, self.L_max + 1):
+                metric[order * order - 1] *= 0.5
+            self._orthonormal_cache[key] = metric
+        return metric[:size].sqrt()
 
     def normalized_moments(self, moments, l_max):
         size = l_max * (l_max + 2)

@@ -9,6 +9,8 @@ updates never need to be re-recorded.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from ..mobius.pair_table import set_capture_safe
@@ -150,7 +152,6 @@ class GraphStepper:
         structures: int,
         loss_weights,
         device,
-        compile_descriptor: bool = True,
         world_size: int = 1,
     ):
         self.model = model
@@ -172,34 +173,6 @@ class GraphStepper:
         self.stream = torch.cuda.Stream(device=device)
         self.pool = torch.cuda.graph_pool_handle()
         self.parameters = list(model.parameters())
-        self.compile_descriptor = compile_descriptor
-        self.compiled = False
-        self._eager_compute_state = None
-        self._eager_contract = None
-
-    def _install_compile(self) -> None:
-        descriptor = getattr(self.model, "descriptor", None)
-        if descriptor is None or not hasattr(descriptor, "compute_state"):
-            return
-        self._eager_compute_state = descriptor.compute_state
-        self._eager_contract = descriptor.contract_forces
-        try:
-            descriptor.compute_state = torch.compile(
-                self._eager_compute_state, dynamic=True
-            )
-            descriptor.contract_forces = torch.compile(
-                self._eager_contract, dynamic=True
-            )
-            self.compiled = True
-        except Exception:
-            self._restore_eager()
-
-    def _restore_eager(self) -> None:
-        descriptor = getattr(self.model, "descriptor", None)
-        if descriptor is not None and self._eager_compute_state is not None:
-            descriptor.compute_state = self._eager_compute_state
-            descriptor.contract_forces = self._eager_contract
-        self.compiled = False
 
     def zero_grads(self) -> None:
         _zero_grads(self.parameters)
@@ -214,6 +187,12 @@ class GraphStepper:
         key = (n_cap, radial_cap, angular_cap)
         bucket = self.buckets.get(key)
         if bucket is None:
+            if os.environ.get("RUNE_GRAPH_DEBUG"):
+                print(
+                    f"[graph] capture bucket atoms={n_real - _MIN_DUMMY_ATOMS} "
+                    f"radial={radial} angular={angular} caps={key}",
+                    flush=True,
+                )
             bucket = _Bucket(n_cap, radial_cap, angular_cap, self.structures, self.device)
             self.buckets[key] = bucket
             self._capture(bucket, batch, normalization_counts)
@@ -275,6 +254,24 @@ class GraphStepper:
         loss.backward()
         return loss, sums, local_counts
 
+    def _record(self, bucket: _Bucket):
+        stream = self.stream
+        stream.wait_stream(torch.cuda.current_stream())
+        self.zero_grads()
+        with torch.cuda.stream(stream):
+            self._run_step(bucket)
+            self.zero_grads()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        self.zero_grads()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream, pool=self.pool):
+            bucket.loss, bucket.sums, bucket.local_counts = self._run_step(bucket)
+        torch.cuda.synchronize()
+        self.zero_grads()
+        return graph
+
     def _capture(self, bucket: _Bucket, batch: dict, normalization_counts: torch.Tensor) -> None:
         bucket.norm_counts.copy_(normalization_counts)
         bucket.copy_inputs(batch)
@@ -282,36 +279,9 @@ class GraphStepper:
             parameter.grad.detach().clone() if parameter.grad is not None else None
             for parameter in self.parameters
         ]
-        if self.compile_descriptor and self._eager_compute_state is None:
-            self._install_compile()
         set_capture_safe(True)
         try:
-            stream = self.stream
-            stream.wait_stream(torch.cuda.current_stream())
-            self.zero_grads()
-            with torch.cuda.stream(stream):
-                try:
-                    for _ in range(1):
-                        self._run_step(bucket)
-                        self.zero_grads()
-                except Exception:
-                    if not self.compiled:
-                        raise
-                    torch.cuda.synchronize()
-                    self._restore_eager()
-                    for _ in range(1):
-                        self._run_step(bucket)
-                        self.zero_grads()
-            torch.cuda.current_stream().wait_stream(stream)
-            torch.cuda.synchronize()
-            self.zero_grads()
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream, pool=self.pool):
-                bucket.loss, bucket.sums, bucket.local_counts = self._run_step(bucket)
-            torch.cuda.synchronize()
-            self.zero_grads()
-            bucket.graph = graph
+            bucket.graph = self._record(bucket)
         finally:
             set_capture_safe(False)
         for parameter, previous in zip(self.parameters, saved):

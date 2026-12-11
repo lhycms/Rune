@@ -70,7 +70,6 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "gradient_clip_norm": None,
         "descriptor_scaler_max_batches": None,
         "cuda_graph": False,
-        "cuda_graph_compile": False,
     },
 }
 
@@ -273,8 +272,6 @@ def _check_config(config: Mapping[str, Any]) -> None:
     _check_positive_int(runtime, "gradient_accumulation_steps")
     if not isinstance(runtime["cuda_graph"], bool):
         raise ValueError("runtime.cuda_graph must be a boolean.")
-    if not isinstance(runtime["cuda_graph_compile"], bool):
-        raise ValueError("runtime.cuda_graph_compile must be a boolean.")
     _check_nonnegative_int(runtime, "save_every")
     _check_nonnegative_int(runtime, "keep_every")
     _check_nonnegative_int(runtime, "export_every")
