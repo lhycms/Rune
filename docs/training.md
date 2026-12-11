@@ -170,6 +170,8 @@ shape CUDA graphs:
 [runtime]
 device = "cuda"
 cuda_graph = true
+# For long runs: compile the descriptor and force contraction inside the graph.
+cuda_graph_compile = true
 ```
 
 The trainer pads each micro-batch to bucketed atom and edge capacities and
@@ -196,6 +198,12 @@ Requirements and limits:
 - Captured-backward accumulation into fixed gradient buffers means training
   runs must not replace `.grad` tensors (`set_to_none`); the trainer zeroes
   gradients in place automatically in this mode.
+- `runtime.cuda_graph_compile = true` wraps the descriptor state and force
+  contraction in `torch.compile` before capture. The first training step then
+  pays a one-time compilation (about 20 s in our tests) and steady epochs run
+  about 15% faster; it pays off after roughly ten epochs. If compilation
+  raises, the trainer falls back to eager descriptor calls without failing the
+  run.
 
 ## Outputs and checkpoint retention
 

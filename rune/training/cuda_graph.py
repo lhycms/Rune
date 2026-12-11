@@ -144,7 +144,14 @@ class _Bucket:
 class GraphStepper:
     """Execute training micro-batches through captured CUDA graphs."""
 
-    def __init__(self, model, structures: int, loss_weights, device):
+    def __init__(
+        self,
+        model,
+        structures: int,
+        loss_weights,
+        device,
+        compile_descriptor: bool = True,
+    ):
         self.model = model
         self.structures = int(structures)
         self.device = device
@@ -160,6 +167,34 @@ class GraphStepper:
         self.stream = torch.cuda.Stream(device=device)
         self.pool = torch.cuda.graph_pool_handle()
         self.parameters = list(model.parameters())
+        self.compile_descriptor = compile_descriptor
+        self.compiled = False
+        self._eager_compute_state = None
+        self._eager_contract = None
+
+    def _install_compile(self) -> None:
+        descriptor = getattr(self.model, "descriptor", None)
+        if descriptor is None or not hasattr(descriptor, "compute_state"):
+            return
+        self._eager_compute_state = descriptor.compute_state
+        self._eager_contract = descriptor.contract_forces
+        try:
+            descriptor.compute_state = torch.compile(
+                self._eager_compute_state, dynamic=True
+            )
+            descriptor.contract_forces = torch.compile(
+                self._eager_contract, dynamic=True
+            )
+            self.compiled = True
+        except Exception:
+            self._restore_eager()
+
+    def _restore_eager(self) -> None:
+        descriptor = getattr(self.model, "descriptor", None)
+        if descriptor is not None and self._eager_compute_state is not None:
+            descriptor.compute_state = self._eager_compute_state
+            descriptor.contract_forces = self._eager_contract
+        self.compiled = False
 
     def zero_grads(self) -> None:
         _zero_grads(self.parameters)
@@ -240,15 +275,26 @@ class GraphStepper:
             parameter.grad.detach().clone() if parameter.grad is not None else None
             for parameter in self.parameters
         ]
+        if self.compile_descriptor and self._eager_compute_state is None:
+            self._install_compile()
         set_capture_safe(True)
         try:
             stream = self.stream
             stream.wait_stream(torch.cuda.current_stream())
             self.zero_grads()
             with torch.cuda.stream(stream):
-                for _ in range(1):
-                    self._run_step(bucket)
-                    self.zero_grads()
+                try:
+                    for _ in range(1):
+                        self._run_step(bucket)
+                        self.zero_grads()
+                except Exception:
+                    if not self.compiled:
+                        raise
+                    torch.cuda.synchronize()
+                    self._restore_eager()
+                    for _ in range(1):
+                        self._run_step(bucket)
+                        self.zero_grads()
             torch.cuda.current_stream().wait_stream(stream)
             torch.cuda.synchronize()
             self.zero_grads()

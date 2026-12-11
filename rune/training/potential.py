@@ -298,6 +298,7 @@ class GradientTrainer:
             int(self.config["data"]["batch_size"]),
             self.config["loss"],
             self.device,
+            compile_descriptor=bool(runtime["cuda_graph_compile"]),
         )
 
     def _zero_gradients(self) -> None:
@@ -710,7 +711,10 @@ class GradientTrainer:
         print(f"Device: {self.device}")
         print(f"Execution: {self.context.describe()}")
         if self.graph_stepper is not None:
-            print("Training step: CUDA graph (static batches)")
+            mode = "static batches"
+            if self.config["runtime"]["cuda_graph_compile"]:
+                mode += ", compiled descriptors"
+            print(f"Training step: CUDA graph ({mode})")
         print(f"Parameters: {sum(p.numel() for p in self.model.parameters())}")
 
     def _log_epoch(

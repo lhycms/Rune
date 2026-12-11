@@ -215,7 +215,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `data` indexing | `index_dir = ".rune_index"`, `cache_index = true` |
 | `optimizer` | AdamW: `epochs = 500`, `learning_rate = 0.001`, `weight_decay = 0.0001`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8` |
 | `loss` | `energy = 1.0`, `forces = 1.0`, `virial = 0.1` |
-| `runtime` | `device = "auto"`, `seed = 42`, `gradient_accumulation_steps = 1`, optional `gradient_clip_norm`, `cuda_graph = false` |
+| `runtime` | `device = "auto"`, `seed = 42`, `gradient_accumulation_steps = 1`, optional `gradient_clip_norm`, `cuda_graph = false`, `cuda_graph_compile = false` |
 | `runtime` checkpoints | `save_every = 1`, `keep_every = 0`, `export_every = 0`; optional `resume` path |
 | `runtime` initialization | `resume_model_only = false`, `resume_reset_best = false`, `compute_descriptor_scaler_once = true`, optional `descriptor_scaler_max_batches` |
 | `runtime` logging | `progress_log_interval = 0` |
@@ -231,7 +231,11 @@ the first epochs capture new shapes and later epochs replay them; padded atoms
 and edges form isolated dummy clusters whose energies are masked. The
 evaluation pass, gradient clipping and optimizer step stay eager. Graph memory
 scales with the bucket peak, which limits the useful batch size on smaller
-GPUs. See [CUDA graph training](training.md#cuda-graph-training-step).
+GPUs. `runtime.cuda_graph_compile = true` additionally compiles the descriptor
+and force-contraction kernels inside the graph; the first training step pays a
+one-time compilation (about 20 s here) and steady epochs are roughly 15%
+faster, so it pays off after about ten epochs. See
+[CUDA graph training](training.md#cuda-graph-training-step).
 
 ### Learning-rate schedules
 
