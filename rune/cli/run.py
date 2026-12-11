@@ -69,6 +69,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "gradient_accumulation_steps": 1,
         "gradient_clip_norm": None,
         "descriptor_scaler_max_batches": None,
+        "cuda_graph": False,
     },
 }
 
@@ -269,6 +270,8 @@ def _check_config(config: Mapping[str, Any]) -> None:
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise ValueError(f"loss.{name} must be nonnegative.")
     _check_positive_int(runtime, "gradient_accumulation_steps")
+    if not isinstance(runtime["cuda_graph"], bool):
+        raise ValueError("runtime.cuda_graph must be a boolean.")
     _check_nonnegative_int(runtime, "save_every")
     _check_nonnegative_int(runtime, "keep_every")
     _check_nonnegative_int(runtime, "export_every")

@@ -7,9 +7,10 @@ from .descriptor import Descriptor
 from .zbl import ZBLRepulsion
 
 
-def _structure_ids(n_atoms_per_structure, device):
+def _structure_ids(n_atoms_per_structure, total_atoms, device):
     counts = n_atoms_per_structure.to(device=device, dtype=torch.long)
-    return torch.repeat_interleave(torch.arange(counts.numel(), device=device), counts)
+    ends = torch.cumsum(counts, dim=0)
+    return torch.searchsorted(ends, torch.arange(total_atoms, device=device), right=True)
 
 
 def _apply_structure_deformation(vectors, deformation, atom_structure_ids):
@@ -100,6 +101,9 @@ class NEP(nn.Module):
                 e_atom = self._atomic_energies(
                     descriptors, batch["types"], edge.center, edge.neighbor, edge_vectors
                 )
+                atom_mask = batch.get("atom_mask")
+                if atom_mask is not None:
+                    e_atom = e_atom * atom_mask
                 # Independent inputs retain the two terms of dE/dR exactly once.
                 descriptor_gradient, edge_gradient = torch.autograd.grad(
                     e_atom.sum(),
@@ -127,11 +131,15 @@ class NEP(nn.Module):
             e_atom = self._atomic_energies(
                 state.values, batch["types"], edge.center, edge.neighbor, edge.vectors
             )
+            atom_mask = batch.get("atom_mask")
+            if atom_mask is not None:
+                e_atom = e_atom * atom_mask
             forces = None
             atomic_virial = None
 
         structure_ids = _structure_ids(
             batch["n_atoms_per_structure"],
+            e_atom.shape[0],
             device=e_atom.device,
         )
         n_structures = int(batch["n_atoms_per_structure"].numel())
@@ -199,6 +207,7 @@ class NEP(nn.Module):
             )
             atom_structure_ids = _structure_ids(
                 batch["n_atoms_per_structure"],
+                positions.shape[0],
                 device=positions.device,
             )
             descriptor_batch = batch.copy()

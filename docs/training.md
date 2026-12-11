@@ -161,6 +161,42 @@ To inspect a checkpoint without loading the run configuration:
 python -m rune.cli.run report runs/eq-finetune --checkpoint checkpoints/last.pt
 ```
 
+## CUDA graph training step
+
+On a single CUDA device, a Möbius run can record its training step in static
+shape CUDA graphs:
+
+```toml
+[runtime]
+device = "cuda"
+cuda_graph = true
+```
+
+The trainer pads each micro-batch to bucketed atom and edge capacities and
+captures the model forward, the masked loss and the backward pass the first
+time it sees a bucket; later batches replay the captured graph. Padded atoms
+and edges are isolated dummy clusters (`atom_mask`) whose energies are masked,
+so padding does not change the fitted objective. Gradient clipping, the
+optimizer step and evaluation remain eager, and full-state checkpoints and
+resume behavior are unchanged.
+
+Requirements and limits:
+
+- The selected model plugin must implement `supports_cuda_graph(params)`
+  (the Möbius plugin does), and every training batch must carry energy, force
+  and virial labels.
+- Execution must be single process; distributed training and CUDA graphs are
+  rejected together.
+- The first epochs include graph captures for new shapes; steady throughput
+  appears once the batch-shape buckets have been seen.
+- Graph capture retains the peak training-step memory of each bucket. On a
+  24 GB device, batch sizes up to about 64 are comfortable; larger batches can
+  exhaust memory during capture. Reduce `data.batch_size` or disable
+  `runtime.cuda_graph` when that happens.
+- Captured-backward accumulation into fixed gradient buffers means training
+  runs must not replace `.grad` tensors (`set_to_none`); the trainer zeroes
+  gradients in place automatically in this mode.
+
 ## Outputs and checkpoint retention
 
 A run writes:

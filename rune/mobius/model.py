@@ -14,10 +14,11 @@ from .zbl import ZBLRepulsion
 
 
 def _structure_ids(
-    n_atoms_per_structure: torch.Tensor, device: torch.device
+    n_atoms_per_structure: torch.Tensor, total_atoms: int, device: torch.device
 ) -> torch.Tensor:
     counts = n_atoms_per_structure.to(device=device, dtype=torch.long)
-    return torch.repeat_interleave(torch.arange(counts.numel(), device=device), counts)
+    ends = torch.cumsum(counts, dim=0)
+    return torch.searchsorted(ends, torch.arange(total_atoms, device=device), right=True)
 
 
 def _accumulate_direct_edge_derivatives(
@@ -353,6 +354,9 @@ class Mobius(nn.Module):
                     edge_vectors,
                     moments=moments,
                 )
+                atom_mask = batch.get("atom_mask")
+                if atom_mask is not None:
+                    energies = energies * atom_mask
                 gradients = torch.autograd.grad(
                     energies.sum(),
                     inputs,
@@ -389,10 +393,15 @@ class Mobius(nn.Module):
                 edge.vectors,
                 moments=state.angular.moments,
             )
+            atom_mask = batch.get("atom_mask")
+            if atom_mask is not None:
+                energies = energies * atom_mask
             forces = None
             atomic_virial = None
 
-        structure_ids = _structure_ids(batch["n_atoms_per_structure"], energies.device)
+        structure_ids = _structure_ids(
+            batch["n_atoms_per_structure"], energies.shape[0], energies.device
+        )
         n_structures = int(batch["n_atoms_per_structure"].numel())
         total_energy = energies.new_zeros(n_structures)
         total_energy.scatter_add_(0, structure_ids, energies)

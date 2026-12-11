@@ -53,6 +53,7 @@ class GradientTrainer:
         plugin_identity: dict,
         ddp_options: dict,
         export_model=None,
+        cuda_graph_supported: bool = False,
     ):
         self.path = Path(path)
         self.config = config
@@ -82,6 +83,7 @@ class GradientTrainer:
         self.train_loader, self.test_loader = build_dataloaders(
             self.path, config, model_params, context=self.context
         )
+        self.graph_stepper = self._build_graph_stepper(cuda_graph_supported)
         self.optimizer = _build_optimizer(self.model, config["optimizer"])
         self.scheduler = _build_scheduler(
             self.optimizer, config["optimizer"], config["scheduler"]
@@ -275,6 +277,35 @@ class GradientTrainer:
                 f"(min={torch.min(scaler).item():.6e}, max={torch.max(scaler).item():.6e})."
             )
 
+    def _build_graph_stepper(self, cuda_graph_supported: bool):
+        runtime = self.config["runtime"]
+        if not runtime["cuda_graph"]:
+            return None
+        if not cuda_graph_supported:
+            raise ValueError(
+                "runtime.cuda_graph requires a model plugin with CUDA graph support."
+            )
+        if self.context.is_distributed:
+            raise ValueError(
+                "runtime.cuda_graph does not support distributed execution."
+            )
+        if self.device.type != "cuda":
+            raise ValueError("runtime.cuda_graph requires a CUDA device.")
+        from .cuda_graph import GraphStepper
+
+        return GraphStepper(
+            unwrap_model(self.model),
+            int(self.config["data"]["batch_size"]),
+            self.config["loss"],
+            self.device,
+        )
+
+    def _zero_gradients(self) -> None:
+        if self.graph_stepper is not None:
+            self.graph_stepper.zero_grads()
+        else:
+            self.optimizer.zero_grad(set_to_none=True)
+
     def _train_epoch(self) -> EpochMetrics:
         self.model.train()
         start = time.perf_counter()
@@ -286,7 +317,7 @@ class GradientTrainer:
         accumulation_steps = self.config["runtime"]["gradient_accumulation_steps"]
         if accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be >= 1.")
-        self.optimizer.zero_grad(set_to_none=True)
+        self._zero_gradients()
         total_steps = len(self.train_loader)
         iterator = iter(self.train_loader)
 
@@ -303,27 +334,33 @@ class GradientTrainer:
             for window_index, batch in enumerate(window_batches):
                 step = window_start + window_index + 1
                 compute_start = time.perf_counter()
-                batch = self._prepare_batch(batch)
                 should_step = window_index == window_size - 1
-                sync_context = nullcontext()
-                if (
-                    self.context.is_distributed
-                    and not should_step
-                    and hasattr(self.model, "no_sync")
-                ):
-                    sync_context = self.model.no_sync()
-                with sync_context:
-                    prediction = self.model(batch)
-                    loss, loss_statistics = self._compute_loss(
-                        prediction,
-                        batch,
-                        normalization_counts=normalization_counts,
+                if self.graph_stepper is not None:
+                    sums, counts = self.graph_stepper.step(
+                        batch, normalization_counts
                     )
-                    loss.backward()
+                    loss_statistics = {"sums": sums, "counts": counts}
+                else:
+                    batch = self._prepare_batch(batch)
+                    sync_context = nullcontext()
+                    if (
+                        self.context.is_distributed
+                        and not should_step
+                        and hasattr(self.model, "no_sync")
+                    ):
+                        sync_context = self.model.no_sync()
+                    with sync_context:
+                        prediction = self.model(batch)
+                        loss, loss_statistics = self._compute_loss(
+                            prediction,
+                            batch,
+                            normalization_counts=normalization_counts,
+                        )
+                        loss.backward()
                 if should_step:
                     self._clip_gradients()
                     self.optimizer.step()
-                    self.optimizer.zero_grad(set_to_none=True)
+                    self._zero_gradients()
                 self._accumulate_loss_statistics(
                     loss_sums, loss_counts, loss_statistics
                 )
@@ -672,6 +709,8 @@ class GradientTrainer:
         print(f"Scheduler: {self.config['scheduler']['name']}")
         print(f"Device: {self.device}")
         print(f"Execution: {self.context.describe()}")
+        if self.graph_stepper is not None:
+            print("Training step: CUDA graph (static batches)")
         print(f"Parameters: {sum(p.numel() for p in self.model.parameters())}")
 
     def _log_epoch(

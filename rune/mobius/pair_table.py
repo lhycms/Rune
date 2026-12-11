@@ -10,27 +10,42 @@ avoids the heavy atomic contention.
 import torch
 
 
-def _segment_sum(values, pair_index):
-    """Sum rows of ``values`` sharing consecutive equal ``pair_index`` values."""
+_CAPTURE_SAFE = False
+
+
+def set_capture_safe(enabled: bool) -> None:
+    """Force the fixed-shape atomic reduction, e.g. while recording a graph."""
+    global _CAPTURE_SAFE
+    _CAPTURE_SAFE = bool(enabled)
+
+
+def _capturing() -> bool:
+    if _CAPTURE_SAFE:
+        return True
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.is_current_stream_capturing()
+
+
+def _segment_sum(values, pair_index, n_pairs):
+    """Sum rows of ``values`` by ``pair_index`` into fixed ``n_pairs`` rows.
+
+    Outside CUDA graph capture the sorted segment reduction avoids the atomic
+    contention of ``index_add_``. During capture ``segment_reduce`` and
+    ``bincount`` are not capturable, so the fixed-shape atomic reduction is
+    recorded instead; graph replay removes the launch overhead that motivated
+    the segment path.
+    """
     if values.shape[0] == 0:
-        empty = values.new_zeros((0, values.shape[1]))
-        return pair_index.new_zeros((0,)), empty
-    order = torch.argsort(pair_index, stable=True)
-    sorted_pairs = pair_index[order]
-    sorted_values = values[order]
-    unique_pairs, counts = torch.unique_consecutive(
-        sorted_pairs, return_counts=True
-    )
+        return values.new_zeros((n_pairs, values.shape[1]))
     segment_reduce = getattr(torch, "segment_reduce", None)
-    if segment_reduce is not None and values.is_cuda:
-        reduced = segment_reduce(sorted_values, "sum", lengths=counts)
-    else:
-        inverse = torch.repeat_interleave(
-            torch.arange(unique_pairs.numel(), device=values.device), counts
-        )
-        reduced = values.new_zeros((unique_pairs.numel(), values.shape[1]))
-        reduced.index_add_(0, inverse, sorted_values)
-    return unique_pairs, reduced
+    if segment_reduce is not None and values.is_cuda and not _capturing():
+        order = torch.argsort(pair_index, stable=True)
+        counts = torch.bincount(pair_index[order], minlength=n_pairs)
+        return segment_reduce(values[order], "sum", lengths=counts)
+    reduced = values.new_zeros((n_pairs, values.shape[1]))
+    reduced.index_add_(0, pair_index, values)
+    return reduced
 
 
 class PairTableLookup(torch.autograd.Function):
@@ -50,17 +65,12 @@ class PairTableLookup(torch.autograd.Function):
         flat_dim = 1
         for size in trailing:
             flat_dim *= size
-        table_grad = torch.zeros(
-            (ctx.n_pairs, flat_dim),
-            dtype=grad_output.dtype,
-            device=grad_output.device,
+        reduced = _segment_sum(
+            grad_output.reshape(grad_output.shape[0], flat_dim),
+            pair_index,
+            ctx.n_pairs,
         )
-        if pair_index.numel():
-            unique_pairs, reduced = _segment_sum(
-                grad_output.reshape(pair_index.numel(), flat_dim), pair_index
-            )
-            table_grad[unique_pairs] = reduced
-        return table_grad.reshape(ctx.table_shape), None
+        return reduced.reshape(ctx.table_shape), None
 
 
 def pair_table_lookup(table, first, second):

@@ -130,6 +130,10 @@ def get_ddp_options(params: dict) -> dict:
     return {"find_unused_parameters": False}
 
 
+def supports_cuda_graph(params: dict) -> bool:
+    return True
+
+
 def load_model(path, device=None):
     from ..runtime.checkpoint import read_checkpoint
 

@@ -38,8 +38,9 @@ flowchart LR
 | [`nep/`](../rune/nep/) and [`mobius/`](../rune/mobius/) | Model parameters, descriptors, network, derivatives and external interfaces. |
 
 Each model plugin exposes `resolve_params()`, `build_model()` and
-`get_ddp_options()`. Loading, export and Calculator construction are optional
-model capabilities. The shared CLI and trainer do not select a model through
+`get_ddp_options()`. Loading, export, Calculator construction and CUDA-graph
+training support (`supports_cuda_graph(params)`) are optional model
+capabilities. The shared CLI and trainer do not select a model through
 model-name branches, and the two built-in model packages do not import one
 another. This keeps model changes local while retaining common training
 behavior.

@@ -595,6 +595,22 @@ class AngularDescriptor(nn.Module):
         self.register_buffer("q_cubic_index", cubic_index, persistent=False)
         self.register_buffer("q_cubic_matrix", cubic_matrix, persistent=False)
 
+        extra_components = set()
+        if self.has_q_1111:
+            extra_components.update((0, 1, 2))
+        if self.has_q_222:
+            extra_components.update((3, 4, 5, 6, 7))
+        if self.has_q_112:
+            extra_components.update(range(8))
+        self.weight_extra_components = tuple(
+            sorted(index for index in extra_components if index < num_lm)
+        )
+        self.register_buffer(
+            "weight_extra_index",
+            torch.tensor(self.weight_extra_components, dtype=torch.long),
+            persistent=False,
+        )
+
         derivative_exponents, derivative_coefficients = _angular_basis_derivative_data(
             self.L_max
         )
