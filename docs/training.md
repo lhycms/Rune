@@ -201,7 +201,10 @@ Requirements and limits:
   exhausted memory because the composition, and therefore the bucket sizes,
   differed; treat larger batches as shape-dependent. Batch 256 did not fit.
   Reduce `data.batch_size` or disable `runtime.cuda_graph` when capture runs
-  out of memory.
+  out of memory. Padding scales with the bucket granularity: setting
+  `runtime.cuda_graph_atom_bucket`, `cuda_graph_radial_bucket` and
+  `cuda_graph_angular_bucket` to smaller values (for example 512 / 4096 /
+  2048) cuts padding for small batches, at the cost of more captured graphs.
 - Captured-backward accumulation into fixed gradient buffers means training
   runs must not replace `.grad` tensors (`set_to_none`); the trainer zeroes
   gradients in place automatically in this mode.

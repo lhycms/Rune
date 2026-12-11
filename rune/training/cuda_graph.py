@@ -153,10 +153,16 @@ class GraphStepper:
         loss_weights,
         device,
         world_size: int = 1,
+        atom_bucket: int = _ATOM_BUCKET,
+        radial_bucket: int = _RADIAL_EDGE_BUCKET,
+        angular_bucket: int = _ANGULAR_EDGE_BUCKET,
     ):
         self.model = model
         self.structures = int(structures)
         self.device = device
+        self.atom_bucket = int(atom_bucket)
+        self.radial_bucket = int(radial_bucket)
+        self.angular_bucket = int(angular_bucket)
         self.weights = torch.tensor(
             [
                 float(loss_weights["energy"]),
@@ -179,11 +185,17 @@ class GraphStepper:
 
     def _bucket_for(self, batch: dict, normalization_counts: torch.Tensor) -> _Bucket:
         n_real = int(batch["types"].numel()) + _MIN_DUMMY_ATOMS
-        n_cap = (n_real + _ATOM_BUCKET - 1) // _ATOM_BUCKET * _ATOM_BUCKET
+        n_cap = (n_real + self.atom_bucket - 1) // self.atom_bucket * self.atom_bucket
         radial = int(batch["radial_center"].numel())
         angular = int(batch["angular_center"].numel())
-        radial_cap = max(_RADIAL_EDGE_BUCKET, (radial + _RADIAL_EDGE_BUCKET - 1) // _RADIAL_EDGE_BUCKET * _RADIAL_EDGE_BUCKET)
-        angular_cap = max(_ANGULAR_EDGE_BUCKET, (angular + _ANGULAR_EDGE_BUCKET - 1) // _ANGULAR_EDGE_BUCKET * _ANGULAR_EDGE_BUCKET)
+        radial_cap = max(
+            self.radial_bucket,
+            (radial + self.radial_bucket - 1) // self.radial_bucket * self.radial_bucket,
+        )
+        angular_cap = max(
+            self.angular_bucket,
+            (angular + self.angular_bucket - 1) // self.angular_bucket * self.angular_bucket,
+        )
         key = (n_cap, radial_cap, angular_cap)
         bucket = self.buckets.get(key)
         if bucket is None:

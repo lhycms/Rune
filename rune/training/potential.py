@@ -309,6 +309,9 @@ class GradientTrainer:
             self.config["loss"],
             self.device,
             world_size=self.context.world_size,
+            atom_bucket=int(runtime["cuda_graph_atom_bucket"]),
+            radial_bucket=int(runtime["cuda_graph_radial_bucket"]),
+            angular_bucket=int(runtime["cuda_graph_angular_bucket"]),
         )
 
     def _zero_gradients(self) -> None:
